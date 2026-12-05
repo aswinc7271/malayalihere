@@ -1,0 +1,4 @@
+node_modules/
+out/stills/
+out/*_raw.mp4
+public/raw/appu_*.jpg
