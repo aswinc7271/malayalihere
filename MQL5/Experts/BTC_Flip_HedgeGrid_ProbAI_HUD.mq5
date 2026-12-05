@@ -3,7 +3,7 @@
 //|         $50 -> $1000 BTC Hedge Grid + Win Probability Engine     |
 //+------------------------------------------------------------------+
 #property copyright "Algo Desk Pro"
-#property version   "3.00"
+#property version   "3.01"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -213,29 +213,33 @@ void OnTick()
 
    // 1. Check Basket Take-Profit Closures
    bool closedAny = false;
+   bool closeFailed = false;
    if(buyCount > 0 && buyProfit >= activeTargetTP)
    {
-      ClosePositionsByType(POSITION_TYPE_BUY);
-      buyCount = 0;
+      if(ClosePositionsByType(POSITION_TYPE_BUY)) { buyCount = 0; buyLots = 0.0; buyProfit = 0.0; }
+      else closeFailed = true;
       closedAny = true;
    }
    if(sellCount > 0 && sellProfit >= activeTargetTP)
    {
-      ClosePositionsByType(POSITION_TYPE_SELL);
-      sellCount = 0;
+      if(ClosePositionsByType(POSITION_TYPE_SELL)) { sellCount = 0; sellLots = 0.0; sellProfit = 0.0; }
+      else closeFailed = true;
       closedAny = true;
    }
-   // Combined Hedge Relief Close
+   // Combined Hedge Relief Close (uses only baskets that are still open)
    if((buyCount + sellCount) >= 6 && (buyProfit + sellProfit) >= (activeTargetTP * 1.5))
    {
-      ClosePositionsByType(-1);
-      buyCount = 0;
-      sellCount = 0;
+      if(ClosePositionsByType(-1)) { buyCount = 0; sellCount = 0; buyProfit = 0.0; sellProfit = 0.0; }
+      else closeFailed = true;
       closedAny = true;
    }
 
    if(closedAny)
       UpdateHistoricalWinRate();
+
+   // Never stack a fresh cycle on top of a basket that failed to close; retry next tick
+   if(closeFailed)
+      return;
 
    if(g_IsPaused || g_DDTriggered)
       return;
@@ -297,8 +301,15 @@ void OnTick()
 //+------------------------------------------------------------------+
 double CalculateTradeWinProbability(ENUM_ORDER_TYPE side, int currentLayers, string &statusOut)
 {
-   double rsi[2], bbMid[2], bbUpper[2], bbLower[2], atr[2], adxMain[2], plusDI[2], minusDI[2];
-   double ema50[2], ema200[2];
+   // Dynamic arrays set as series so that [0] = current bar, [1] = last closed bar.
+   // (Fixed-size arrays are filled oldest-first, which made [0] the PREVIOUS bar.)
+   double rsi[], bbMid[], bbUpper[], bbLower[], atr[], adxMain[], plusDI[], minusDI[];
+   double ema50[], ema200[];
+   ArraySetAsSeries(rsi, true);     ArraySetAsSeries(bbMid, true);
+   ArraySetAsSeries(bbUpper, true); ArraySetAsSeries(bbLower, true);
+   ArraySetAsSeries(atr, true);     ArraySetAsSeries(adxMain, true);
+   ArraySetAsSeries(plusDI, true);  ArraySetAsSeries(minusDI, true);
+   ArraySetAsSeries(ema50, true);   ArraySetAsSeries(ema200, true);
 
    if(CopyBuffer(h_rsi_m5,      0, 0, 2, rsi)     < 2) return 0.0;
    if(CopyBuffer(h_bands_m5,    0, 0, 2, bbMid)   < 2) return 0.0;
@@ -472,17 +483,27 @@ void OpenOrder(ENUM_ORDER_TYPE orderType, double lot, string tag)
 
 //+------------------------------------------------------------------+
 //| Helper: Close Positions (-1 = All, or BUY/SELL)                  |
+//| Returns true only if every targeted position was closed.         |
 //+------------------------------------------------------------------+
-void ClosePositionsByType(int targetType)
+bool ClosePositionsByType(int targetType)
 {
+   bool allClosed = true;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       if(!posInfo.SelectByIndex(i)) continue;
       if(posInfo.Symbol() != _Symbol || posInfo.Magic() != MagicNumber) continue;
 
       if(targetType == -1 || posInfo.PositionType() == targetType)
-         trade.PositionClose(posInfo.Ticket());
+      {
+         if(!trade.PositionClose(posInfo.Ticket()))
+         {
+            allClosed = false;
+            PrintFormat("Close failed for #%I64u: %u %s", posInfo.Ticket(),
+                        trade.ResultRetcode(), trade.ResultRetcodeDescription());
+         }
+      }
    }
+   return allClosed;
 }
 
 //+------------------------------------------------------------------+
@@ -494,9 +515,14 @@ double NormalizeLot(double lot)
    double maxLot  = MathMin(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), MaxSingleLot);
    double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
 
+   if(lotStep <= 0.0) lotStep = 0.01;
+   if(maxLot < minLot) maxLot = minLot;
+
    lot = MathMax(minLot, MathMin(maxLot, lot));
-   lot = MathFloor(lot / lotStep) * lotStep;
-   return NormalizeDouble(lot, 2);
+   // +1e-7 guards against e.g. 0.03/0.01 = 2.9999999 flooring down to 0.02
+   lot = MathFloor(lot / lotStep + 1e-7) * lotStep;
+   int digits = (int)MathMax(0, MathCeil(-MathLog10(lotStep) - 1e-9));
+   return NormalizeDouble(MathMax(minLot, lot), digits);
 }
 
 //+------------------------------------------------------------------+
@@ -509,6 +535,13 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(sparam == PFX + "BTN_PAUSE")
    {
       g_IsPaused = !g_IsPaused;
+      if(!g_IsPaused && g_DDTriggered)
+      {
+         // Manual resume acknowledges the drawdown: measure DD from current equity again.
+         g_PeakEquity  = AccountInfoDouble(ACCOUNT_EQUITY);
+         g_DDTriggered = false;
+         Print("Resumed after drawdown lock - peak equity reset to ", DoubleToString(g_PeakEquity, 2));
+      }
       ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
       UpdateDashboard();
    }
@@ -614,13 +647,13 @@ void UpdateDashboard()
       {
          buyCnt++;
          buyLot += posInfo.Volume();
-         buyPnl += posInfo.Profit() + posInfo.Swap();
+         buyPnl += posInfo.Profit() + posInfo.Swap() + posInfo.Commission();
       }
       else
       {
          sellCnt++;
          sellLot += posInfo.Volume();
-         sellPnl += posInfo.Profit() + posInfo.Swap();
+         sellPnl += posInfo.Profit() + posInfo.Swap() + posInfo.Commission();
       }
    }
 
