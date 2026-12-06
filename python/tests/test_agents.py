@@ -2,12 +2,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from flip_agents import indicators as ind
-from flip_agents.agents import (MarketData, MomentumAgent, RegimeAgent, RiskAgent, StructureAgent,
-                                TrendAgent, VolatilityAgent, Vote, default_agents)
-from flip_agents.bridge import read_signal, render_signal, write_signal
-from flip_agents.coordinator import decide
-from flip_agents.data import SyntheticSource, resample_from_m5
+import btc_flip_agents as fa
+from btc_flip_agents import (MarketData, MomentumAgent, RegimeAgent, RiskAgent, StructureAgent,
+                             SyntheticSource, TrendAgent, VolatilityAgent, Vote, decide, default_agents,
+                             read_signal, render_signal, resample_from_m5, write_signal)
+
+ind = fa.ind
 
 
 def market(drift: float, seed: int = 7, **kw) -> MarketData:
