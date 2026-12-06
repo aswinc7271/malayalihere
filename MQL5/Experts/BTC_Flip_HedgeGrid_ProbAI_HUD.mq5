@@ -1,9 +1,11 @@
 //+------------------------------------------------------------------+
 //|                                 BTC_Flip_HedgeGrid_ProbAI_HUD.mq5|
-//|         $50 -> $1000 BTC Hedge Grid + Win Probability Engine     |
+//|   BTC Hedge Grid + Win Probability Engine (USD or USC cent acct) |
+//|   Money inputs are in ACCOUNT currency (USC on cent accounts).   |
+//|   Price inputs (grid step, spread, TP move) are BTC price in $.  |
 //+------------------------------------------------------------------+
 #property copyright "Algo Desk Pro"
-#property version   "3.01"
+#property version   "3.10"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -12,15 +14,23 @@
 CTrade         trade;
 CPositionInfo  posInfo;
 
+enum ENUM_BASKET_TP_MODE
+{
+   TP_ACCOUNT_MONEY = 0,   // Fixed money target (scaled with balance)
+   TP_PRICE_MOVE    = 1    // Average BTC price move x basket lots (broker-independent)
+};
+
 //--- INPUT PARAMETERS
-input group "=== 1. $50 -> $1,000 Flip & Risk Settings ==="
-input double   StartCapitalUSD       = 50.0;      // Starting Balance Reference ($)
-input double   FlipTargetUSD         = 1000.0;    // Account Flip Goal ($)
+input group "=== 1. Flip & Risk Settings (money = ACCOUNT currency, e.g. USC) ==="
+input double   StartCapitalUSD       = 50.0;      // Starting Balance Reference (account ccy)
+input double   FlipTargetUSD         = 1000.0;    // Account Flip Goal (account ccy)
 input bool     EnableFlipCompounding = true;      // Auto-Scale Base Lot & TP with Equity
-input double   CompoundingStepUSD    = 100.0;     // Add +0.01 Base Lot per $X Equity Gain
+input double   CompoundingStepUSD    = 100.0;     // Add +1x Base Lot per X Balance Gain (account ccy)
 input double   MaxBaseLot            = 0.10;      // Max Compounded Base Lot
 input double   MaxDrawdownPct        = 45.0;      // Equity Circuit Breaker (%) - 0 to Disable
 input bool     CloseAllOnDD          = false;     // Liquidate All on Max DD (False = Freeze Layers)
+input double   BasketStopLossPct     = 30.0;      // Per-Basket Stop Loss (% of Balance) - 0 to Disable
+input int      StopLossCooldownMin   = 60;        // Minutes Before a Stopped Side May Re-Enter
 
 input group "=== 2. Win-Probability & High-Winrate Gates ==="
 input bool     EnableProbFilter      = true;      // Enforce Win-Probability Check on Every Trade
@@ -36,16 +46,18 @@ input double   InitialLot            = 0.01;      // Initial Base Lot Size
 input double   LotMultiplier         = 1.32;      // Martingale Layer Multiplier (1.0 = Flat Grid)
 input double   MaxSingleLot          = 0.50;      // Hard Cap per Individual Order
 input int      MaxLayersPerSide      = 12;        // Max Open Layers per Side (Buy / Sell)
-input double   GridStepUSD           = 180.0;     // Min BTC Price Distance Between Layers ($)
+input double   GridStepUSD           = 180.0;     // Min BTC Price Distance Between Layers ($ price)
 input double   StepMultiplier        = 1.12;      // Grid Step Expansion Factor (1.0 = Fixed)
 
 input group "=== 4. Basket Take-Profit & Hedging ==="
 input bool     EnableBuySide         = true;      // Trade Long (BUY) Grid
 input bool     EnableSellSide        = true;      // Trade Short (SELL) Grid
-input double   BaseBasketTP_USD      = 2.50;      // Net Basket Profit Target ($) at $50 Balance
+input ENUM_BASKET_TP_MODE BasketTPMode = TP_ACCOUNT_MONEY; // Basket Take-Profit Mode
+input double   BaseBasketTP_USD      = 2.50;      // [Money mode] Basket TP (account ccy) at Start Capital
+input double   BasketTPMoveUSD       = 200.0;     // [Price-move mode] Avg BTC Move ($) x Basket Lots
 input bool     UseHedgeLock          = true;      // Pause New Opposite Cycle if Side >= Trigger
 input int      HedgeTriggerLayer     = 8;         // Layer Depth to Activate Hedge Margin Lock
-input double   MaxSpreadUSD          = 45.0;      // Max Allowed BTC Spread ($)
+input double   MaxSpreadUSD          = 45.0;      // Max Allowed BTC Spread ($ price)
 
 input group "=== 5. Execution & HUD Dashboard ==="
 input ulong    MagicNumber           = 50100099;  // Unique EA Magic Number
@@ -72,6 +84,13 @@ string   g_BuyStatusNote   = "SCANNING";
 string   g_SellStatusNote  = "SCANNING";
 double   g_RealizedWinRate = 0.0;
 int      g_TotalClosed     = 0;
+
+// Account currency & ladder risk (computed from broker tick value)
+string   g_Cur             = "USD";
+double   g_LadderMaxLoss   = 0.0;   // loss in account ccy when the last layer opens
+double   g_WipeOutMove     = -1.0;  // BTC $ move from L1 that loses the whole balance (-1 = never)
+datetime g_BuyCooldownUntil  = 0;
+datetime g_SellCooldownUntil = 0;
 
 // Dashboard Object Prefix
 const string PFX = "BTCPROB_";
@@ -101,8 +120,17 @@ int OnInit()
       return(INIT_FAILED);
    }
 
+   g_Cur = AccountInfoString(ACCOUNT_CURRENCY);
    g_PeakEquity = MathMax(AccountInfoDouble(ACCOUNT_EQUITY), StartCapitalUSD);
    UpdateHistoricalWinRate();
+
+   double bal0 = AccountInfoDouble(ACCOUNT_BALANCE);
+   UpdateLadderRisk(ActiveBaseLot(bal0), bal0);
+   PrintFormat("Account ccy=%s | 1 lot x $1 BTC move = %.4f %s | full %d-layer ladder loss = %.2f %s | wipe-out move = %s",
+               g_Cur, ValuePerPriceUnit(), g_Cur, MaxLayersPerSide, g_LadderMaxLoss, g_Cur,
+               (g_WipeOutMove < 0 ? "none" : "$" + DoubleToString(g_WipeOutMove, 0)));
+   if(g_LadderMaxLoss > bal0)
+      Print("WARNING: a full grid ladder loses more than the account balance. Lower InitialLot/LotMultiplier/MaxLayersPerSide or keep BasketStopLossPct enabled.");
 
    if(ShowDashboard)
       CreateDashboard();
@@ -201,33 +229,50 @@ void OnTick()
    g_SellWinProb = CalculateTradeWinProbability(ORDER_TYPE_SELL, sellCount, g_SellStatusNote);
 
    // Dynamic Flip Scaling Calculations
-   double scaleFactor = 1.0;
-   if(EnableFlipCompounding && balance > StartCapitalUSD)
-   {
-      double extraSteps = MathFloor((balance - StartCapitalUSD) / CompoundingStepUSD);
-      scaleFactor = 1.0 + extraSteps;
-   }
+   double activeBaseLot = ActiveBaseLot(balance);
+   double buyTP  = BasketTarget(balance, buyLots);
+   double sellTP = BasketTarget(balance, sellLots);
 
-   double activeBaseLot  = NormalizeLot(MathMin(InitialLot * scaleFactor, MaxBaseLot));
-   double activeTargetTP = BaseBasketTP_USD * (EnableFlipCompounding ? MathMax(1.0, balance / StartCapitalUSD) : 1.0);
-
-   // 1. Check Basket Take-Profit Closures
    bool closedAny = false;
    bool closeFailed = false;
-   if(buyCount > 0 && buyProfit >= activeTargetTP)
+
+   // 0. Per-Basket Stop Loss (works even while paused / DD-frozen)
+   if(BasketStopLossPct > 0.0)
+   {
+      double slMoney = balance * BasketStopLossPct / 100.0;
+      if(buyCount > 0 && -buyProfit >= slMoney)
+      {
+         PrintFormat("BUY basket stop: %.2f %s (limit %.2f)", buyProfit, g_Cur, slMoney);
+         if(ClosePositionsByType(POSITION_TYPE_BUY)) { buyCount = 0; buyLots = 0.0; buyProfit = 0.0; }
+         else closeFailed = true;
+         g_BuyCooldownUntil = TimeCurrent() + StopLossCooldownMin * 60;
+         closedAny = true;
+      }
+      if(sellCount > 0 && -sellProfit >= slMoney)
+      {
+         PrintFormat("SELL basket stop: %.2f %s (limit %.2f)", sellProfit, g_Cur, slMoney);
+         if(ClosePositionsByType(POSITION_TYPE_SELL)) { sellCount = 0; sellLots = 0.0; sellProfit = 0.0; }
+         else closeFailed = true;
+         g_SellCooldownUntil = TimeCurrent() + StopLossCooldownMin * 60;
+         closedAny = true;
+      }
+   }
+
+   // 1. Check Basket Take-Profit Closures
+   if(buyCount > 0 && buyProfit >= buyTP)
    {
       if(ClosePositionsByType(POSITION_TYPE_BUY)) { buyCount = 0; buyLots = 0.0; buyProfit = 0.0; }
       else closeFailed = true;
       closedAny = true;
    }
-   if(sellCount > 0 && sellProfit >= activeTargetTP)
+   if(sellCount > 0 && sellProfit >= sellTP)
    {
       if(ClosePositionsByType(POSITION_TYPE_SELL)) { sellCount = 0; sellLots = 0.0; sellProfit = 0.0; }
       else closeFailed = true;
       closedAny = true;
    }
    // Combined Hedge Relief Close (uses only baskets that are still open)
-   if((buyCount + sellCount) >= 6 && (buyProfit + sellProfit) >= (activeTargetTP * 1.5))
+   if((buyCount + sellCount) >= 6 && (buyProfit + sellProfit) >= (MathMax(buyTP, sellTP) * 1.5))
    {
       if(ClosePositionsByType(-1)) { buyCount = 0; sellCount = 0; buyProfit = 0.0; sellProfit = 0.0; }
       else closeFailed = true;
@@ -258,7 +303,7 @@ void OnTick()
       double reqWinProb = (buyCount == 0) ? MinEntryWinProbPct : MinLayerWinProbPct;
       bool probApproved = (!EnableProbFilter || g_BuyWinProb >= reqWinProb);
 
-      if(buyCount == 0 && allowNewBuyCycle && probApproved)
+      if(buyCount == 0 && allowNewBuyCycle && probApproved && TimeCurrent() >= g_BuyCooldownUntil)
       {
          OpenOrder(ORDER_TYPE_BUY, activeBaseLot, StringFormat("BUY_L1_P%.0f", g_BuyWinProb));
       }
@@ -280,7 +325,7 @@ void OnTick()
       double reqWinProb = (sellCount == 0) ? MinEntryWinProbPct : MinLayerWinProbPct;
       bool probApproved = (!EnableProbFilter || g_SellWinProb >= reqWinProb);
 
-      if(sellCount == 0 && allowNewSellCycle && probApproved)
+      if(sellCount == 0 && allowNewSellCycle && probApproved && TimeCurrent() >= g_SellCooldownUntil)
       {
          OpenOrder(ORDER_TYPE_SELL, activeBaseLot, StringFormat("SELL_L1_P%.0f", g_SellWinProb));
       }
@@ -434,6 +479,77 @@ double CalculateTradeWinProbability(ENUM_ORDER_TYPE side, int currentLayers, str
 }
 
 //+------------------------------------------------------------------+
+//| Account money per 1.0 BTC price move for 1.00 lot                |
+//| (from broker tick value, so it is correct on USC cent accounts)  |
+//+------------------------------------------------------------------+
+double ValuePerPriceUnit()
+{
+   double tv = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   if(tv <= 0.0) tv = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double ts = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   return (ts > 0.0) ? tv / ts : 0.0;
+}
+
+//+------------------------------------------------------------------+
+//| Compounded base lot for the current balance                      |
+//+------------------------------------------------------------------+
+double ActiveBaseLot(double balance)
+{
+   double scaleFactor = 1.0;
+   if(EnableFlipCompounding && balance > StartCapitalUSD && CompoundingStepUSD > 0.0)
+      scaleFactor = 1.0 + MathFloor((balance - StartCapitalUSD) / CompoundingStepUSD);
+   return NormalizeLot(MathMin(InitialLot * scaleFactor, MaxBaseLot));
+}
+
+//+------------------------------------------------------------------+
+//| Basket take-profit in account currency                           |
+//+------------------------------------------------------------------+
+double BasketTarget(double balance, double basketLots)
+{
+   if(BasketTPMode == TP_PRICE_MOVE)
+      return MathMax(BasketTPMoveUSD * basketLots * ValuePerPriceUnit(), 0.0);
+   return BaseBasketTP_USD * (EnableFlipCompounding ? MathMax(1.0, balance / MathMax(StartCapitalUSD, 0.01)) : 1.0);
+}
+
+//+------------------------------------------------------------------+
+//| Worst-case ladder risk from a fresh L1 (ignores margin refusals) |
+//| g_LadderMaxLoss : loss when the last layer opens                 |
+//| g_WipeOutMove   : adverse BTC move that loses `capital`          |
+//+------------------------------------------------------------------+
+void UpdateLadderRisk(double baseLot, double capital)
+{
+   double v = ValuePerPriceUnit();
+   int n = MathMax(1, MaxLayersPerSide);
+   double opens[], lots[];
+   ArrayResize(opens, n);
+   ArrayResize(lots, n);
+
+   opens[0] = 0.0;
+   lots[0]  = NormalizeLot(baseLot);
+   for(int k = 1; k < n; k++)
+   {
+      opens[k] = opens[k - 1] + GridStepUSD * MathPow(StepMultiplier, k - 1);
+      lots[k]  = NormalizeLot(baseLot * MathPow(LotMultiplier, k));
+   }
+
+   double sumL = 0.0, sumLO = 0.0;
+   g_WipeOutMove = -1.0;
+   for(int k = 0; k < n; k++)
+   {
+      sumL  += lots[k];
+      sumLO += lots[k] * opens[k];
+      double segEnd = (k < n - 1) ? opens[k + 1] : DBL_MAX;
+      // loss(x) = v * (sumL * x - sumLO) while layers 0..k are open
+      if(g_WipeOutMove < 0.0 && v > 0.0 && sumL > 0.0)
+      {
+         double x = (capital / v + sumLO) / sumL;
+         if(x <= segEnd) g_WipeOutMove = MathMax(x, opens[k]);
+      }
+   }
+   g_LadderMaxLoss = v * (sumL * opens[n - 1] - sumLO);
+}
+
+//+------------------------------------------------------------------+
 //| Calculate Historical Realized Win Rate (%) for This EA           |
 //+------------------------------------------------------------------+
 void UpdateHistoricalWinRate()
@@ -573,11 +689,11 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 //+------------------------------------------------------------------+
 void CreateDashboard()
 {
-   int x = 18, y = 24, w = 335, h = 415;
+   int x = 18, y = 24, w = 335, h = 455;
 
    CreateRect(PFX + "BG", x, y, w, h, C'15,19,26', C'55,70,95');
    CreateRect(PFX + "HDR", x, y, w, 34, C'25,33,48', C'55,70,95');
-   CreateLabel(PFX + "TITLE", x + 12, y + 9, "BTC $50 -> $1K PROBABILITY HUD", 10, clrGold, "Arial Bold");
+   CreateLabel(PFX + "TITLE", x + 12, y + 9, StringFormat("BTC %.0f -> %.0f %s HUD", StartCapitalUSD, FlipTargetUSD, g_Cur), 10, clrGold, "Arial Bold");
    CreateLabel(PFX + "STATUS", x + 258, y + 10, "ACTIVE", 9, clrLime, "Arial Bold");
 
    // Flip Progress Bar
@@ -606,8 +722,10 @@ void CreateDashboard()
       "Probability Gates:",
       "Active Base / Multi:",
       "Dynamic Basket TP:",
-      "BUY Grid (L / Lots / $):",
-      "SELL Grid (L / Lots / $):"
+      "BUY Grid (L / Lots / P&L):",
+      "SELL Grid (L / Lots / P&L):",
+      "Full Ladder Loss:",
+      "Wipe-out BTC Move:"
    };
 
    for(int i = 0; i < ArraySize(labels); i++)
@@ -617,7 +735,7 @@ void CreateDashboard()
    }
 
    // Interactive Control Buttons
-   int btnY = y + 315;
+   int btnY = y + 355;
    CreateButton(PFX + "BTN_PAUSE",      x + 12,  btnY,      150, 34, "PAUSE ALGO",  C'45,55,75',  clrWhite);
    CreateButton(PFX + "BTN_CLOSE_ALL",  x + 172, btnY,      151, 34, "CLOSE ALL",   C'175,40,45', clrWhite);
    CreateButton(PFX + "BTN_CLOSE_BUY",  x + 12,  btnY + 42, 150, 32, "CLOSE BUYS",  C'25,110,75', clrWhite);
@@ -657,16 +775,15 @@ void UpdateDashboard()
       }
    }
 
-   double scale = (EnableFlipCompounding && bal > StartCapitalUSD) ? (1.0 + MathFloor((bal - StartCapitalUSD) / CompoundingStepUSD)) : 1.0;
-   double curLot = NormalizeLot(MathMin(InitialLot * scale, MaxBaseLot));
-   double curTP  = BaseBasketTP_USD * (EnableFlipCompounding ? MathMax(1.0, bal / StartCapitalUSD) : 1.0);
+   double curLot = ActiveBaseLot(bal);
+   UpdateLadderRisk(curLot, bal);
 
    // Progress Bar
    double pct = ((eq - StartCapitalUSD) / MathMax(1.0, FlipTargetUSD - StartCapitalUSD)) * 100.0;
    pct = MathMax(0.0, MathMin(100.0, pct));
    int fillW = (int)MathMax(4, ((335 - 26) * (pct / 100.0)));
    ObjectSetInteger(0, PFX + "PROG_FILL", OBJPROP_XSIZE, fillW);
-   ObjectSetString(0, PFX + "PROG_TXT", OBJPROP_TEXT, StringFormat("Flip Goal ($%.0f): %.1f%%", FlipTargetUSD, pct));
+   ObjectSetString(0, PFX + "PROG_TXT", OBJPROP_TEXT, StringFormat("Flip Goal (%.0f %s): %.1f%%", FlipTargetUSD, g_Cur, pct));
 
    // Probability Cards Update
    double buyReq  = (buyCnt == 0)  ? MinEntryWinProbPct : MinLayerWinProbPct;
@@ -686,11 +803,11 @@ void UpdateDashboard()
    ObjectSetString(0, PFX + "BTN_PAUSE", OBJPROP_TEXT, g_IsPaused ? "RESUME ALGO" : "PAUSE ALGO");
 
    // Metric Rows
-   ObjectSetString(0, PFX + "VAL_0", OBJPROP_TEXT, StringFormat("$%.2f / $%.2f", bal, eq));
-   ObjectSetString(0, PFX + "VAL_1", OBJPROP_TEXT, StringFormat("%s$%.2f", (flt >= 0 ? "+" : ""), flt));
+   ObjectSetString(0, PFX + "VAL_0", OBJPROP_TEXT, StringFormat("%.2f / %.2f %s", bal, eq, g_Cur));
+   ObjectSetString(0, PFX + "VAL_1", OBJPROP_TEXT, StringFormat("%s%.2f %s", (flt >= 0 ? "+" : ""), flt, g_Cur));
    ObjectSetInteger(0, PFX + "VAL_1", OBJPROP_COLOR, (flt >= 0 ? clrLime : clrTomato));
 
-   ObjectSetString(0, PFX + "VAL_2", OBJPROP_TEXT, StringFormat("%.1f%% ($%.0f)", dd, g_PeakEquity));
+   ObjectSetString(0, PFX + "VAL_2", OBJPROP_TEXT, StringFormat("%.1f%% (pk %.0f)", dd, g_PeakEquity));
    ObjectSetInteger(0, PFX + "VAL_2", OBJPROP_COLOR, (dd > 25.0 ? clrOrange : clrWhite));
 
    string wrText = (g_TotalClosed > 0) ? StringFormat("%.1f%% (%d trades)", g_RealizedWinRate, g_TotalClosed) : "0.0% (Warmup)";
@@ -699,13 +816,26 @@ void UpdateDashboard()
 
    ObjectSetString(0, PFX + "VAL_4", OBJPROP_TEXT, StringFormat("L1 >=%.0f%% | L2+ >=%.0f%%", MinEntryWinProbPct, MinLayerWinProbPct));
    ObjectSetString(0, PFX + "VAL_5", OBJPROP_TEXT, StringFormat("%.2f lot (x%.2f)", curLot, LotMultiplier));
-   ObjectSetString(0, PFX + "VAL_6", OBJPROP_TEXT, StringFormat("$%.2f", curTP));
+   string tpTxt = (BasketTPMode == TP_PRICE_MOVE) ? StringFormat("+$%.0f move", BasketTPMoveUSD)
+                                                  : StringFormat("%.2f %s", BasketTarget(bal, 0.0), g_Cur);
+   if(BasketStopLossPct > 0.0) tpTxt += StringFormat(" | SL %.0f%%", BasketStopLossPct);
+   ObjectSetString(0, PFX + "VAL_6", OBJPROP_TEXT, tpTxt);
 
-   ObjectSetString(0, PFX + "VAL_7", OBJPROP_TEXT, StringFormat("%dL | %.2f | $%.2f", buyCnt, buyLot, buyPnl));
+   ObjectSetString(0, PFX + "VAL_7", OBJPROP_TEXT, StringFormat("%dL | %.2f | %.2f", buyCnt, buyLot, buyPnl));
    ObjectSetInteger(0, PFX + "VAL_7", OBJPROP_COLOR, (buyPnl >= 0 ? clrLightGreen : clrSalmon));
 
-   ObjectSetString(0, PFX + "VAL_8", OBJPROP_TEXT, StringFormat("%dL | %.2f | $%.2f", sellCnt, sellLot, sellPnl));
+   ObjectSetString(0, PFX + "VAL_8", OBJPROP_TEXT, StringFormat("%dL | %.2f | %.2f", sellCnt, sellLot, sellPnl));
    ObjectSetInteger(0, PFX + "VAL_8", OBJPROP_COLOR, (sellPnl >= 0 ? clrLightGreen : clrSalmon));
+
+   ObjectSetString(0, PFX + "VAL_9", OBJPROP_TEXT, StringFormat("-%.0f %s (L%d)", g_LadderMaxLoss, g_Cur, MaxLayersPerSide));
+   ObjectSetInteger(0, PFX + "VAL_9", OBJPROP_COLOR, (g_LadderMaxLoss > bal ? clrRed : clrWhite));
+
+   double px = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   string wipeTxt = (g_WipeOutMove < 0.0) ? "beyond full ladder"
+                  : StringFormat("$%.0f (%.1f%%)", g_WipeOutMove, (px > 0.0 ? g_WipeOutMove / px * 100.0 : 0.0));
+   ObjectSetString(0, PFX + "VAL_10", OBJPROP_TEXT, wipeTxt);
+   ObjectSetInteger(0, PFX + "VAL_10", OBJPROP_COLOR,
+                    (g_WipeOutMove >= 0.0 && px > 0.0 && g_WipeOutMove / px < 0.05) ? clrRed : clrWhite);
 
    ChartRedraw(0);
 }
